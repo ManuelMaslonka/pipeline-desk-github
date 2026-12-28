@@ -1,0 +1,5 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="com.maslonka.ci-runner">
+        <host implementation="com.maslonka.cirunner.GitLabHost"/>
+    </extensions>
+</idea-plugin>

@@ -1,0 +1,28 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Test and build
+        run: ./build.sh test buildPlugin --console=plain
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/distributions/ci-runner.zip
+          # The plugin is a zip already, a second one around it could not be installed.
+          archive: false
+          if-no-files-found: error

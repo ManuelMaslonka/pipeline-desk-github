@@ -12,8 +12,8 @@ It uses the accounts already set up in **Settings | Version Control | GitHub / G
 Filter the history by branch and status, or load older runs under the table. Double-click a run to open it in the browser.
 
 Double-click a job to open its log in a new tab, a failed one at its first error. Double-click a step to open the log where
-that step starts. Groups can be folded and
-**Find** works as in any editor. GitLab logs grow while the job runs; GitHub publishes a log only when the job finishes.
+that step starts. Groups can be folded and **Find** works as in any editor. GitLab logs grow while the job runs; GitHub
+publishes a log only when the job finishes.
 
 Cancel and re-run are in the toolbar and in the context menu.
 
@@ -30,3 +30,6 @@ Other repositories can be added per project in **Settings | Version Control | CI
 
 Runs the tests and the JetBrains plugin verifier. The plugin is in `build/distributions/ci-runner.zip`;
 install it with **Settings | Plugins | ⚙ | Install Plugin from Disk…**. It needs IntelliJ IDEA 2026.3.
+
+The **Build** workflow on GitHub does the same without the verifier on every push to `master`, and can be started by hand.
+Its artifact is the plugin zip, ready to install.

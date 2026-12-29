@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>com.maslonka.pipeline-desk-github</id>
     <name>Pipeline Desk for GitHub</name>
-    <version>1.0.2</version>
+    <version>1.1.0</version>
     <vendor>Maslonka</vendor>
     <description><![CDATA[
         <p>Run GitHub Actions workflows and GitLab pipelines, follow them on a timeline and read their logs without leaving
@@ -9,16 +9,23 @@
         <ul>
             <li>Finds the repositories, workflows and parameters of the open project by itself. Other repositories can be added in Settings.</li>
             <li>Builds a form for workflow inputs: text, numbers, checkboxes, choices and environments.</li>
-            <li>Shows the history of runs. A click opens a run to its jobs and steps, and you can cancel it or run it again.</li>
-            <li>Draws the jobs and steps of a run on a timeline, also while it runs.</li>
-            <li>Opens the log of a job next to its steps, at the first error or at the step you chose.</li>
+            <li>Shows the history of runs with their branch, state and duration, and filters it. You can stop a run or run it again.</li>
+            <li>Draws the jobs and steps of a run on a timeline, also while it runs, and its jobs as a graph of what waited for what.</li>
+            <li>Shows the end of the log right below the timeline, and the whole one next to its steps, at the first error or at the step you chose.</li>
+            <li>Lists the artifacts of a run and downloads them.</li>
         </ul>
         <p>Uses the GitHub and GitLab accounts you are already logged in to in the IDE and stores no tokens of its own.</p>
         <p>This is an independent project, not affiliated with or endorsed by GitHub or GitLab. GitHub® is a registered trademark
         of GitHub, Inc. GitLab® is a registered trademark of GitLab Inc.</p>
     ]]></description>
     <change-notes><![CDATA[
-        <p>The first version.</p>
+        <ul>
+            <li>New design, the same as in Pipeline Desk for Jenkins: a toolbar with names, workflows, the history and the selected run next to each other. A button switches between the two plugins.</li>
+            <li>New: the tab Stages shows which jobs of a run waited for which.</li>
+            <li>New: the end of the log below the timeline, and tabs with the log and the artifacts of a run.</li>
+            <li>The jobs of a run are only in its timeline now; a click on a job opens its steps there.</li>
+            <li>New: find a workflow by its name, and see how its last run ended.</li>
+        </ul>
     ]]></change-notes>
 
     <depends>com.intellij.modules.platform</depends>

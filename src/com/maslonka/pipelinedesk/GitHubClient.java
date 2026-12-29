@@ -1,15 +1,21 @@
 package com.maslonka.pipelinedesk;
 
+import com.intellij.openapi.progress.ProgressIndicator;
 import com.google.gson.JsonObject;
 import org.yaml.snakeyaml.error.YAMLException;
 
+import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -17,6 +23,8 @@ final class GitHubClient implements CiClient {
     private final CiHttp http;
     /** The API address of the repository. */
     private final String repo;
+    /** By file and commit, so they never change. Empty when there is no such file. */
+    private final Map<String, List<WorkflowYaml.Plan>> plans = new ConcurrentHashMap<>();
 
     GitHubClient(CiHttp http, String repo) {
         this.http = http;
@@ -107,6 +115,7 @@ final class GitHubClient implements CiClient {
 
     private static CiRun run(JsonObject json) {
         CiStatus status = status(json);
+        Instant started = Objects.requireNonNullElseGet(Json.instant(json, "run_started_at"), () -> Json.instant(json, "created_at"));
         String name = Json.string(json, "name", "");
         String actor = json.get("actor") instanceof JsonObject user ? Json.string(user, "login") : null;
         return new CiRun(
@@ -118,14 +127,19 @@ final class GitHubClient implements CiClient {
             Json.string(json, "head_branch", ""),
             Stream.of(Json.string(json, "event"), actor).filter(Objects::nonNull).collect(Collectors.joining(" by ")),
             status,
-            Objects.requireNonNullElseGet(Json.instant(json, "run_started_at"), () -> Json.instant(json, "created_at")),
+            started,
             Json.string(json, "html_url", ""),
-            !status.active());
+            !status.active(),
+            Json.string(json, "path", "").replaceFirst("@.*", ""),
+            Json.string(json, "head_sha", ""),
+            CiRun.finished(status, started, Json.instant(json, "updated_at")));
     }
 
     @Override
     public List<CiJob> jobs(CiRun run) throws CiException {
-        return Json.objects(http.json(repo + "/actions/runs/" + run.id() + "/jobs?per_page=100").getAsJsonObject().get("jobs")).stream()
+        List<JsonObject> found = Json.objects(http.json(repo + "/actions/runs/" + run.id() + "/jobs?per_page=100").getAsJsonObject().get("jobs"));
+        Map<Long, Set<Long>> after = found.size() < 2 ? Map.of() : after(found, plans(run));
+        return found.stream()
             .map(job -> new CiJob(
                 job.get("id").getAsLong(),
                 Json.string(job, "name"),
@@ -135,8 +149,43 @@ final class GitHubClient implements CiClient {
                 Json.instant(job, "completed_at"),
                 Json.objects(job.get("steps")).stream()
                     .map(it -> new CiStep(Json.string(it, "name"), status(it), Json.instant(it, "started_at"), Json.instant(it, "completed_at")))
-                    .toList()))
+                    .toList(),
+                found.size() < 2 ? Set.of() : after.get(job.get("id").getAsLong())))
             .toList();
+    }
+
+    /** The API does not tell what a job waited for, only the workflow file does. Empty when that is not known. */
+    private List<WorkflowYaml.Plan> plans(CiRun run) {
+        // Runs of GitHub itself, such as Dependabot, have no file.
+        if (!run.file().startsWith(".github/")) return List.of();
+        String key = run.file() + "@" + run.commit();
+        List<WorkflowYaml.Plan> known = plans.get(key);
+        if (known != null) return known;
+        try {
+            known = WorkflowYaml.jobs(file(run.file(), run.commit()));
+        } catch (CiException e) {
+            // The jobs are worth showing without it. Another failure may be over the next time.
+            known = List.of();
+            if (e.status != 404 && !(e.getCause() instanceof YAMLException)) return known;
+        }
+        plans.put(key, known);
+        return known;
+    }
+
+    // shortcut: the jobs of a called workflow stand next to each other, read its file too when their order matters.
+    private static Map<Long, Set<Long>> after(List<JsonObject> jobs, List<WorkflowYaml.Plan> plans) {
+        Map<Long, WorkflowYaml.Plan> planned = new HashMap<>();
+        Map<String, Set<Long>> ids = new HashMap<>();
+        for (JsonObject job : jobs) {
+            WorkflowYaml.Plan plan = WorkflowYaml.Plan.of(Json.string(job, "name", ""), plans);
+            if (plan == null) continue;
+            long id = job.get("id").getAsLong();
+            planned.put(id, plan);
+            ids.computeIfAbsent(plan.id(), _ -> new HashSet<>()).add(id);
+        }
+        Map<Long, Set<Long>> after = new HashMap<>();
+        planned.forEach((id, plan) -> after.put(id, plan.needs().stream().flatMap(it -> ids.getOrDefault(it, Set.of()).stream()).collect(Collectors.toSet())));
+        return after;
     }
 
     @Override
@@ -148,6 +197,19 @@ final class GitHubClient implements CiClient {
             throw new CiException(job.status().active()
                 ? "GitHub publishes the log when the job finishes" : "This job has no log, or it has already expired", e);
         }
+    }
+
+    @Override
+    public List<CiArtifact> artifacts(CiRun run) throws CiException {
+        return Json.objects(http.json(repo + "/actions/runs/" + run.id() + "/artifacts?per_page=100").getAsJsonObject().get("artifacts")).stream()
+            .map(it -> new CiArtifact(Json.string(it, "name", ""), Json.string(it, "name", "") + ".zip", it.get("size_in_bytes").getAsLong(),
+                it.get("expired").getAsBoolean(), repo + "/actions/artifacts/" + it.get("id").getAsLong() + "/zip"))
+            .toList();
+    }
+
+    @Override
+    public void download(CiArtifact artifact, Path target, ProgressIndicator indicator) throws CiException {
+        http.download(artifact.url(), target, indicator);
     }
 
     @Override

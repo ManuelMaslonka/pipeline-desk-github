@@ -7,23 +7,27 @@ It uses the accounts already set up in **Settings | Version Control | GitHub / G
 
 The **Pipeline Desk for GitHub** tool window at the bottom reads from left to right:
 
-1. **Workflows** of the open project's repository. Double-click one with a green arrow, or press **Run Workflow…**, choose the
-   branch, fill in the parameters and press **Run**. The new run is selected and opened, and updates while it runs.
-2. **History**: click a run to open its jobs, click a job to open its steps (or use → and ←). A failed or running job opens
-   by itself. Filter by branch and status, or load older runs under the table.
-3. **The selected run**: who started it, and its jobs and steps on a common time axis.
+1. **Workflows** of the open project's repository, each with the state of its last run. Type above the list to find one; the menu
+   **···** chooses another repository. Double-click a workflow, or press **Run**, choose the
+   branch, fill in the parameters and press **Run**. The new run is selected, and updates while it runs.
+2. **Run history** with the branch, the start and the duration of each run. Filter by branch and status, or load older runs under the table.
+3. **The selected run**: its duration, finished jobs and result, and in tabs
+   - **Timeline**: its jobs on a common time axis. A click (or → and ←) opens the steps of a job. The end of the log is below.
+   - **Stages**: what its jobs waited for. GitHub tells the order only in the workflow file, so it is read from there; GitLab jobs follow their stages.
+   - **Logs** of the selected job, or else of the failed one.
+   - **Artifacts**, to download.
 
-Double-click a job, or press Enter, to open its log in a new tab, a failed one at its first error. Double-click a step to open
+Double-click a job in the timeline or in the stages, or press Enter, to open its log in a new tab, a failed one at its first error. Double-click a step to open
 the log where that step starts. The steps are also listed next to the log, a click jumps to them. Groups can be folded and
 **Find** works as in any editor. GitLab logs grow while the job runs; GitHub publishes a log only when the job finishes,
 until then the tab shows the steps.
 
-Cancel and re-run are in the toolbar and in the context menu.
+Stop and rerun are in the toolbar and in the context menu.
 
 A greyed workflow has no `workflow_dispatch` trigger on the current or the default branch.
 For GitLab the form offers pipeline inputs (17.10 and newer) and the variables described in `.gitlab-ci.yml`.
 
-Other repositories can be added per project in **Settings | Version Control | Pipeline Desk for GitHub** or from the tool window's ⋮ menu.
+Other repositories can be added per project in **Settings | Version Control | Pipeline Desk for GitHub** or with **Settings** in the toolbar.
 
 ## Build
 

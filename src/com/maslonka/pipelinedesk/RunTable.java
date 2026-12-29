@@ -1,20 +1,14 @@
 package com.maslonka.pipelinedesk;
 
+import com.intellij.icons.AllIcons;
 import com.intellij.ui.AnimatedIcon;
-import com.intellij.ui.ColoredTableCellRenderer;
-import com.intellij.ui.RowIcon;
-import com.intellij.ui.SimpleTextAttributes;
 import com.intellij.ui.table.TableView;
 import com.intellij.util.ui.ColumnInfo;
-import com.intellij.util.ui.EmptyIcon;
 import com.intellij.util.ui.JBUI;
 import com.intellij.util.ui.ListTableModel;
 import com.intellij.util.ui.UIUtil;
-import org.jetbrains.annotations.NotNull;
 
 import javax.swing.AbstractAction;
-import javax.swing.Icon;
-import javax.swing.JTable;
 import javax.swing.KeyStroke;
 import javax.swing.ListSelectionModel;
 import javax.swing.table.TableCellRenderer;
@@ -26,28 +20,28 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
-/** Runs, jobs and steps as a table whose rows open with a click or the arrow keys to show what belongs to them. */
+/** The runs of the history, or the jobs of a run, which open with a click or the arrow keys to show their steps. */
 final class RunTable extends TableView<Row> {
     /** Of the opened rows. */
     final Set<String> open = new HashSet<>();
+    /** Whether the runs are of several workflows, so that each has to name its own. */
+    boolean mixed;
 
-    private final Set<String> seen = new HashSet<>();
     private final ListTableModel<Row> model;
-    /** The level that is not indented. */
-    private final int root;
     private final Runnable toggled;
+    private final Cell cell = new Cell();
     private boolean updating;
 
     /** {@code toggled} has to call {@link #show} with the rows that are visible now. */
     @SafeVarargs
-    RunTable(String title, int root, Runnable toggled, ColumnInfo<Row, String>... columns) {
-        this.root = root;
+    RunTable(String title, Runnable toggled, ColumnInfo<Row, String>... columns) {
         this.toggled = toggled;
-        TableCellRenderer names = new NameRenderer();
+        TableCellRenderer names = (_, _, selected, _, index, _) -> name(model().getItem(index), selected);
         ColumnInfo<Row, String> name = new ColumnInfo<>(title) {
             @Override
             public String valueOf(Row row) {
@@ -62,7 +56,6 @@ final class RunTable extends TableView<Row> {
         model = new ListTableModel<>(Stream.concat(Stream.of(name), Arrays.stream(columns)).toArray(ColumnInfo[]::new));
         setModelAndUpdateColumns(model);
         getSelectionModel().setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        setShowGrid(false);
         putClientProperty(AnimatedIcon.ANIMATION_IN_RENDERER_ALLOWED, true);
         MouseAdapter click = new MouseAdapter() {
             private String pressed;
@@ -92,17 +85,19 @@ final class RunTable extends TableView<Row> {
         });
     }
 
-    /** A plain text column; {@code icon} may be null. */
-    static ColumnInfo<Row, String> column(String title, Icon icon, Function<Row, String> text) {
-        TableCellRenderer renderer = new ColoredTableCellRenderer() {
-            @Override
-            protected void customizeCellRenderer(@NotNull JTable table, Object value, boolean selected, boolean hasFocus, int row, int column) {
-                String content = String.valueOf(value);
-                if (icon != null && !content.isEmpty()) setIcon(icon);
-                // Extends the selection under the icon.
-                setFocusBorderAroundIcon(true);
-                append(content, SimpleTextAttributes.GRAYED_ATTRIBUTES);
-            }
+    private ListTableModel<Row> model() {
+        return model;
+    }
+
+    /** A column of plain text, gray or not. */
+    static ColumnInfo<Row, String> column(String title, boolean gray, boolean toRight, Function<Row, String> text) {
+        Cell cell = new Cell();
+        TableCellRenderer renderer = (table, value, selected, _, _, _) -> {
+            String content = String.valueOf(value);
+            cell.start((RunTable) table, selected);
+            if (gray) cell.add(content, Look.GRAY, JBUI.Fonts.smallFont());
+            else cell.plain(content);
+            return (toRight ? cell.toRight() : cell).done(null);
         };
         return new ColumnInfo<>(title) {
             @Override
@@ -115,6 +110,23 @@ final class RunTable extends TableView<Row> {
                 return renderer;
             }
         };
+    }
+
+    private Cell name(Row row, boolean selected) {
+        CiStatus status = row.status();
+        cell.start(this, selected);
+        String tip = Ui.html(status == null ? row.title() : status.text + ": " + row.title());
+        if (row.level() == 0) {
+            CiRun run = row.run();
+            return cell.bar().left(14).front(status.icon()).bold("#" + run.number() + " ").gray(status.text.toLowerCase(Locale.ROOT))
+                .below(AllIcons.Vcs.Branch, run.branch() + "  ·  " + (mixed ? run.workflow() : run.title())).done(tip);
+        }
+        cell.left(row.level() == 1 ? 4 : 30).front(status == null ? null : status.icon());
+        if (status == null || status == CiStatus.SKIPPED) cell.gray(row.title());
+        else cell.plain(row.title());
+        // A line that opens says so behind its name.
+        if (row.opens()) cell.after(open.contains(row.id()) ? UIUtil.getTreeExpandedIcon() : UIUtil.getTreeCollapsedIcon());
+        return cell.done(tip);
     }
 
     private void key(int code, String name, Runnable perform) {
@@ -146,22 +158,14 @@ final class RunTable extends TableView<Row> {
         if (row.opens() && (expand ? open.add(row.id()) : open.remove(row.id()))) toggled.run();
     }
 
-    /** Jobs that need attention open by themselves, but only once, so that they can be closed. */
-    void openNews(CiRun run, List<CiJob> jobs) {
-        for (CiJob job : jobs) {
-            Row row = new Row(run, job, -1, null);
-            if (job.status() != CiStatus.QUEUED && seen.add(row.id()) && (job.status() == CiStatus.FAILED || job.status() == CiStatus.RUNNING)) {
-                open.add(row.id());
-            }
-        }
-    }
-
     /** Keeps the selection; when that row is gone, the row it belonged to is selected. */
     void show(List<Row> rows) {
         Row selected = getSelectedObject();
         updating = true;
         try {
             model.setItems(new ArrayList<>(rows));
+            // The table forgets them with its rows.
+            for (int i = 0; i < rows.size(); i++) setRowHeight(i, JBUI.scale(rows.get(i).level() == 0 ? 50 : rows.get(i).level() == 1 ? 34 : 28));
             for (String id = selected == null ? "" : selected.id(); !id.isEmpty(); id = parent(id)) if (select(id)) break;
         } finally {
             updating = false;
@@ -179,29 +183,5 @@ final class RunTable extends TableView<Row> {
 
     private static String parent(String id) {
         return id.substring(0, Math.max(0, id.lastIndexOf('/')));
-    }
-
-    private final class NameRenderer extends ColoredTableCellRenderer {
-        @Override
-        protected void customizeCellRenderer(@NotNull JTable table, Object value, boolean selected, boolean hasFocus, int index, int column) {
-            Row row = model.getItem(index);
-            CiStatus status = row.status();
-            Icon collapsed = UIUtil.getTreeCollapsedIcon();
-            Icon none = EmptyIcon.create(collapsed);
-            List<Icon> icons = new ArrayList<>();
-            for (int i = root; i < row.level(); i++) icons.add(none);
-            icons.add(!row.opens() ? none : open.contains(row.id()) ? UIUtil.getTreeExpandedIcon() : collapsed);
-            if (status != null) icons.add(status.icon());
-            RowIcon icon = new RowIcon(icons.size(), com.intellij.ui.icons.RowIcon.Alignment.CENTER);
-            for (int i = 0; i < icons.size(); i++) icon.setIcon(icons.get(i), i);
-            setIcon(icon);
-            // Extends the selection under the icon.
-            setFocusBorderAroundIcon(true);
-            boolean gray = status == null || status == CiStatus.SKIPPED;
-            append(row.title(), gray ? SimpleTextAttributes.GRAYED_ATTRIBUTES : SimpleTextAttributes.REGULAR_ATTRIBUTES);
-            if (row.level() == 0) append("  #" + row.run().number(), SimpleTextAttributes.GRAYED_ATTRIBUTES);
-            else if (status != null && status != CiStatus.SUCCESS) append("  " + status.text, SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES);
-            setToolTipText(Ui.html(status == null ? row.title() : status.text + ": " + row.title()));
-        }
     }
 }

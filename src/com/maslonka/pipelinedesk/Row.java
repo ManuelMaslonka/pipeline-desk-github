@@ -51,7 +51,7 @@ record Row(CiRun run, CiJob job, int step, String note) {
     }
 
     boolean opens() {
-        return note == null && step < 0 && (job == null || !job.steps().isEmpty());
+        return job != null && step < 0 && !job.steps().isEmpty();
     }
 
     String title() {

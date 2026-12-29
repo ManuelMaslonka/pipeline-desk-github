@@ -10,6 +10,8 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -17,10 +19,13 @@ import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -153,7 +158,7 @@ public class CiClientTest {
 
     @Test
     public void readsJobsWithAndWithoutSteps() throws CiException {
-        CiRun run = new CiRun(5, 2, "", "7", "", "", "", CiStatus.RUNNING, Instant.EPOCH, "", false);
+        CiRun run = new CiRun(5, 2, "", "7", "", "", "", CiStatus.RUNNING, Instant.EPOCH, "", false, "", "", null);
         answer("/repos/o/r/actions/runs/5/jobs?per_page=100", """
             {"jobs":[{"id":1,"name":"test","status":"in_progress","conclusion":null,"started_at":"2026-01-01T10:00:00Z","completed_at":null,
               "steps":[{"name":"Checkout","status":"completed","conclusion":"success","started_at":"2026-01-01T10:00:00Z","completed_at":"2026-01-01T10:00:02Z"}]},
@@ -167,6 +172,64 @@ public class CiClientTest {
         assertEquals("Checkout", jobs.getFirst().steps().getFirst().name());
         assertEquals(List.of(), jobs.get(1).steps());
         assertEquals("in the order they were created", List.of("build: jar", "test: unit"), gitlab.jobs(run).stream().map(CiJob::name).toList());
+        assertEquals("a stage waits for the one before", List.of(Set.of(), Set.of(8L)), gitlab.jobs(run).stream().map(CiJob::after).toList());
+        assertNull("a run without a file", jobs.get(1).after());
+    }
+
+    @Test
+    public void readsTheOrderOfJobsFromTheWorkflowFile() throws CiException {
+        CiRun run = new CiRun(5, 2, "", "7", "", "", "", CiStatus.RUNNING, Instant.EPOCH, "", false, build.path(), "abc", null);
+        List<String> names = List.of("Lint", "test (ubuntu, 25)", "test (windows, 25)", "Image for arm", "checks / scan", "publish");
+        String jobs = names.stream().map(it -> "{\"id\":%d,\"name\":\"%s\",\"status\":\"queued\"}".formatted(names.indexOf(it), it))
+            .collect(Collectors.joining(","));
+        answer("/repos/o/r/actions/runs/5/jobs?per_page=100", "{\"jobs\":[" + jobs + "]}");
+        String file = "/repos/o/r/contents/.github/workflows/build.yml?ref=abc";
+        answer(500, file, "{\"message\":\"busy\"}");
+        assertNull("the jobs are shown anyway", github.jobs(run).getFirst().after());
+
+        answer(file, """
+            on: push
+            jobs:
+              lint: { name: Lint }
+              test: { needs: lint, strategy: { matrix: { os: [ubuntu, windows], java: [25] } } }
+              image: { name: "Image for ${{ matrix.cpu }}", needs: [lint] }
+              checks: { uses: ./.github/workflows/checks.yml }
+              publish: { needs: [test, image, checks] }
+            """);
+        List<Set<Long>> expected = List.of(Set.of(), Set.of(0L), Set.of(0L), Set.of(0L), Set.of(), Set.of(1L, 2L, 3L, 4L));
+        assertEquals(expected, github.jobs(run).stream().map(CiJob::after).toList());
+        github.jobs(run);
+        assertEquals("the file is read once", 2, calls.stream().filter(it -> it.target().equals(file)).count());
+    }
+
+    @Test
+    public void listsAndDownloadsArtifacts() throws CiException, IOException {
+        CiRun run = new CiRun(5, 2, "", "7", "", "", "", CiStatus.SUCCESS, Instant.EPOCH, "", false, "", "", null);
+        answer("/repos/o/r/actions/runs/5/artifacts?per_page=100",
+            "{\"artifacts\":[{\"id\":3,\"name\":\"report\",\"size_in_bytes\":12,\"expired\":false},{\"id\":4,\"name\":\"old\",\"size_in_bytes\":1,\"expired\":true}]}");
+        answer(302, "/repos/o/r/actions/artifacts/3/zip", "http://localhost:" + server.getAddress().getPort() + "/blob");
+        answer("/blob", "the zip");
+        answer("/api/v4/projects/group%2Fapp/pipelines/5/jobs?per_page=100", """
+            [{"id":8,"name":"jar","artifacts_file":{"filename":"app.zip","size":7},"artifacts_expire_at":null},{"id":9,"name":"lint"}]""");
+        answer("/api/v4/projects/group%2Fapp/jobs/8/artifacts", "the jar");
+
+        List<CiArtifact> found = github.artifacts(run);
+        assertEquals(List.of("report.zip false", "old.zip true"), found.stream().map(it -> it.file() + " " + it.expired()).toList());
+        Path folder = Files.createTempDirectory("artifacts");
+        Path target = folder.resolve("report.zip");
+        github.download(found.getFirst(), target, null);
+        assertEquals("the zip", Files.readString(target));
+        assertNull("the token stays with GitHub", calls.getLast().authorization());
+
+        gitlab.download(gitlab.artifacts(run).getFirst(), target, null);
+        assertEquals("the jar", Files.readString(target));
+        assertThrows(CiException.class, () -> github.download(found.getLast(), target, null));
+        assertEquals("a failed download keeps the old file and leaves nothing else", "the jar", Files.readString(target));
+        try (var files = Files.list(folder)) {
+            assertEquals(1, files.count());
+        }
+        Files.delete(target);
+        Files.delete(folder);
     }
 
     @Test
@@ -179,7 +242,7 @@ public class CiClientTest {
     }
 
     private static CiJob job(long id, CiStatus status) {
-        return new CiJob(id, "job", status, "", null, null, List.of());
+        return new CiJob(id, "job", status, "", null, null, List.of(), Set.of());
     }
 
     @Test

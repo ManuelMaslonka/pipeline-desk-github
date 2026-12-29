@@ -5,25 +5,30 @@ import com.intellij.ide.BrowserUtil;
 import com.intellij.notification.NotificationGroupManager;
 import com.intellij.notification.NotificationType;
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.actionSystem.ActionGroup;
 import com.intellij.openapi.actionSystem.AnAction;
+import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.CommonShortcuts;
 import com.intellij.openapi.actionSystem.DefaultActionGroup;
+import com.intellij.openapi.actionSystem.Separator;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.options.ShowSettingsUtil;
 import com.intellij.openapi.project.Project;
-import com.intellij.openapi.ui.ComboBox;
 import com.intellij.openapi.ui.MessageDialogBuilder;
 import com.intellij.openapi.ui.SimpleToolWindowPanel;
 import com.intellij.openapi.ui.popup.JBPopupFactory;
+import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.util.text.StringUtil;
+import com.intellij.ui.AnimatedIcon;
 import com.intellij.ui.CollectionListModel;
-import com.intellij.ui.ColoredListCellRenderer;
-import com.intellij.ui.JBColor;
+import com.intellij.ui.DocumentAdapter;
 import com.intellij.ui.OnePixelSplitter;
 import com.intellij.ui.PopupHandler;
 import com.intellij.ui.ScrollPaneFactory;
+import com.intellij.ui.SearchTextField;
 import com.intellij.ui.SimpleTextAttributes;
 import com.intellij.ui.components.ActionLink;
+import com.intellij.ui.components.JBLabel;
 import com.intellij.ui.components.JBList;
 import com.intellij.util.text.DateFormatUtil;
 import com.intellij.util.ui.JBUI;
@@ -32,10 +37,16 @@ import com.intellij.util.ui.components.BorderLayoutPanel;
 import kotlinx.coroutines.Job;
 import kotlinx.coroutines.flow.Flow;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
+import javax.swing.JPanel;
+import javax.swing.ListCellRenderer;
 import javax.swing.JComponent;
 import javax.swing.JList;
 import javax.swing.ListSelectionModel;
+import javax.swing.event.DocumentEvent;
+import java.awt.Component;
+import java.awt.GridLayout;
 import java.awt.event.ActionListener; import java.awt.event.HierarchyEvent;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -43,12 +54,13 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.stream.Stream;
 
-/** Workflows on the left, the history of runs in the middle and the timeline of the selected run on the right. */
+/** Workflows on the left, the history of runs in the middle and the selected run on the right. */
 final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     /** After a start the list is polled quickly and the new run gets selected once the server lists it. */
     private record Awaited(CiWorkflow workflow, long lastKnownRun, Instant until) {}
@@ -68,20 +80,28 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     /** They tell when the repositories have to be read again. */
     private final List<Job> watches = new ArrayList<>();
 
-    private final ComboBox<CiRepository> repositories = new ComboBox<>();
+    private List<CiRepository> repositories = List.of();
+    private CiRepository repository;
     private final CollectionListModel<CiWorkflow> workflowModel = new CollectionListModel<>();
-    private final JBList<CiWorkflow> workflows = new JBList<>(workflowModel);
-    final RunTable history = new RunTable("Run", 0, this::toggled,
-        RunTable.column("Workflow", null, it -> it.level() > 0 ? "" : it.run().workflow()),
-        RunTable.column("Branch", AllIcons.Vcs.Branch, it -> it.level() > 0 ? "" : it.run().branch()),
-        RunTable.column("Started", null, CiPanel::started),
-        RunTable.column("Duration", null, this::duration));
-    final DetailsPanel details = new DetailsPanel();
+    final JBList<CiWorkflow> workflows = new JBList<>(workflowModel);
+    final SearchTextField search = new SearchTextField(false);
+    /** All of them, the list may show fewer. */
+    private List<CiWorkflow> loadedWorkflows = List.of();
+    /** How the last run of each workflow ended, by the id of the workflow. */
+    private final Map<String, CiStatus> latest = new HashMap<>();
+    final RunTable history = new RunTable("Run / branch", () -> {},
+        RunTable.column("Started", true, false, it -> Ui.when(it.run().started().toEpochMilli())),
+        RunTable.column("Duration", false, false, this::duration));
+    final DetailsPanel details;
+    private final Desk desk;
+    /** The repository above its workflows. */
+    private final JBLabel repositoryName = Ui.caption("");
+    private final JBLabel runCount = Ui.caption("");
     private final ActionLink older = new ActionLink("Load older runs", (ActionListener) _ -> loadOlder());
-    private final FilterAction<String> branchFilter = new FilterAction<>("Branch",
-        () -> repository() == null ? List.of() : repository().branches(), it -> it, _ -> AllIcons.Vcs.Branch, this::showHistory);
-    private final FilterAction<CiStatus> statusFilter = new FilterAction<>("Status",
-        () -> List.of(CiStatus.RUNNING, CiStatus.SUCCESS, CiStatus.FAILED, CiStatus.CANCELLED), it -> it.text, CiStatus::icon, this::showHistory);
+    private final FilterBox<String> branchFilter = new FilterBox<>("All branches",
+        () -> repository() == null ? List.of() : repository().branches(), it -> it, this::showHistory);
+    private final FilterBox<CiStatus> statusFilter = new FilterBox<>("All statuses",
+        () -> List.of(CiStatus.RUNNING, CiStatus.SUCCESS, CiStatus.FAILED, CiStatus.CANCELLED), it -> it.text, this::showHistory);
 
     private List<List<String>> shownRepositories;
     private List<CiRun> runs = List.of();
@@ -94,30 +114,43 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     private boolean visible;
 
     CiPanel(Project project) {
-        super(false, true);
+        super(true, true);
         this.project = project;
+        details = new DetailsPanel(project, this::openJob);
         repositoryLoader = new Loader(project);
         workflowLoader = new Loader(project);
         runLoader = new Loader(project);
         olderLoader = new Loader(project);
         jobLoader = new Loader(project);
 
-        AnAction start = Ui.action("Run Workflow…", AllIcons.Actions.Execute, () -> !runnable().isEmpty(), this::startRun);
-        AnAction rerun = Ui.action("Re-run", AllIcons.Actions.Rerun, () -> run() != null && run().canRerun(),
-            () -> change("Re-run", "Run it again with the same parameters?", CiClient::rerun));
-        AnAction cancel = Ui.action("Cancel Run", AllIcons.Actions.Suspend, () -> run() != null && run().status().active(),
-            () -> change("Cancel", "Stop this run?", CiClient::cancel));
+        AnAction start = Ui.tool("Run", Look.icon("run"), Look.GREEN, () -> !runnable().isEmpty(), this::startRun);
+        AnAction rerun = Ui.tool("Rerun", Look.icon("rerun"), null, () -> run() != null && run().canRerun(),
+            () -> change("Rerun", "Run it again with the same parameters?", CiClient::rerun));
+        AnAction cancel = Ui.tool("Stop", Look.icon("stop"), Look.RED, () -> run() != null && run().status().active(),
+            () -> change("Stop", "Stop this run?", CiClient::cancel));
         AnAction log = logAction(history);
-        AnAction refresh = Ui.action("Refresh", AllIcons.Actions.Refresh, () -> client() != null, this::loadWorkflows);
+        AnAction refresh = Ui.tool("Refresh", Look.icon("rerun"), null, () -> client() != null, this::loadWorkflows);
+        AnAction settings = Ui.tool("Settings", AllIcons.General.Settings, null, () -> true, () -> Ui.configure(project));
         DefaultActionGroup actions = new DefaultActionGroup(start, rerun, cancel);
         actions.addSeparator();
-        actions.addAll(log, refresh, browseAction(history));
-        setToolbar(Ui.toolbar(this, false, actions));
+        actions.addAll(refresh, log, browseAction(history));
+        actions.addSeparator();
+        actions.add(settings);
 
         workflows.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         workflows.setCellRenderer(new WorkflowRenderer());
+        workflows.setFixedCellHeight(JBUI.scale(32));
         workflows.getAccessibleContext().setAccessibleName("Workflows");
         workflows.getEmptyText().setText("No workflows");
+        workflows.putClientProperty(AnimatedIcon.ANIMATION_IN_RENDERER_ALLOWED, true);
+        search.getTextEditor().getEmptyText().setText("Find workflows…");
+        search.getTextEditor().getAccessibleContext().setAccessibleName("Find a workflow");
+        search.addDocumentListener(new DocumentAdapter() {
+            @Override
+            protected void textChanged(@NotNull DocumentEvent e) {
+                filterWorkflows();
+            }
+        });
         workflows.addListSelectionListener(e -> {
             if (!e.getValueIsAdjusting() && !updating) showHistory();
         });
@@ -127,42 +160,59 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
         });
 
         history.getAccessibleContext().setAccessibleName("Runs");
-        history.widths(360, 110, 170, 150, 80);
+        history.widths(230, 90, 90);
+        FlatHeader.install(history, 14, false);
         // The time stays readable when the tool window is narrow.
-        for (int column : new int[]{3, 4}) history.getColumnModel().getColumn(column).setMinWidth(JBUI.scale(75));
+        for (int column : new int[]{1, 2}) history.getColumnModel().getColumn(column).setMinWidth(JBUI.scale(70));
         history.onSelect(this::selected);
         PopupHandler.installPopupMenu(history, new DefaultActionGroup(log, rerun, cancel, browseAction(history)), Ui.ID);
         PopupHandler.installPopupMenu(details.timeline, new DefaultActionGroup(logAction(details.timeline), browseAction(details.timeline)), Ui.ID);
-        for (RunTable table : List.of(history, details.timeline)) {
-            // A run has several logs, a double-click on it would have to guess.
-            Ui.onDoubleClick(table, () -> {
-                if (table.getSelectedObject() != null && table.getSelectedObject().job() != null) showLog(table);
-            });
-        }
-
-        repositories.setVisible(false);
-        repositories.getAccessibleContext().setAccessibleName("Repository");
-        repositories.addActionListener(_ -> {
-            if (updating) return;
-            branchFilter.value = null;
-            loadWorkflows();
+        // A run has several logs, a double-click on it would have to guess.
+        Ui.onDoubleClick(details.timeline, () -> {
+            if (logJob(details.timeline) != null) showLog(details.timeline);
         });
-        JComponent left = new BorderLayoutPanel().addToTop(repositories).addToCenter(ScrollPaneFactory.createScrollPane(workflows, true));
-        left.setMinimumSize(JBUI.size(120, 0));
-        JComponent filters = Ui.toolbar(history, true, new DefaultActionGroup(branchFilter, statusFilter));
-        filters.setBorder(JBUI.Borders.customLineBottom(JBColor.border()));
+
+        ActionGroup menu = new ActionGroup() {
+            @Override
+            public AnAction @NotNull [] getChildren(@Nullable AnActionEvent e) {
+                List<AnAction> all = new ArrayList<>();
+                if (repositories.size() > 1) {
+                    for (CiRepository each : repositories) {
+                        all.add(Ui.action(each.toString(), each == repository ? AllIcons.Actions.Checked : null, () -> true, () -> choose(each)));
+                    }
+                    all.add(Separator.getInstance());
+                }
+                all.addAll(List.of(start, refresh, settings));
+                return all.toArray(AnAction.EMPTY_ARRAY);
+            }
+        };
+        JComponent left = new BorderLayoutPanel()
+            .addToTop(new BorderLayoutPanel().addToTop(Ui.heading("Workflows", Desk.more(menu, "Repositories and actions"))).addToCenter(Ui.spaced(search))
+                .addToBottom(repositoryName))
+            .addToCenter(ScrollPaneFactory.createScrollPane(workflows, true));
+        left.setMinimumSize(JBUI.size(140, 0));
+        repositoryName.setBorder(JBUI.Borders.empty(4, 14, 8, 8));
+        JPanel filters = new JPanel(new GridLayout(1, 2, JBUI.scale(8), 0));
+        filters.add(branchFilter);
+        filters.add(statusFilter);
+        runCount.setFont(JBUI.Fonts.smallFont().asBold());
         older.setVisible(false);
         older.setBorder(JBUI.Borders.empty(4, 8));
-        OnePixelSplitter right = new OnePixelSplitter(false, "PipelineDesk.details", 0.55f);
-        right.setFirstComponent(new BorderLayoutPanel()
-            .addToTop(filters)
+        BorderLayoutPanel above = new BorderLayoutPanel().addToTop(Ui.heading("Run history", runCount)).addToCenter(Ui.spaced(filters));
+        above.setBorder(JBUI.Borders.customLineBottom(Look.LINE));
+        BorderLayoutPanel middle = new BorderLayoutPanel().addToTop(above)
             .addToCenter(ScrollPaneFactory.createScrollPane(history, true))
-            .addToBottom(new BorderLayoutPanel().addToLeft(older)));
+            .addToBottom(new BorderLayoutPanel().addToLeft(older));
+        middle.setMinimumSize(JBUI.size(220, 0));
+        OnePixelSplitter right = new OnePixelSplitter(false, "PipelineDesk.history", 0.3f);
+        right.setFirstComponent(middle);
         right.setSecondComponent(details);
-        OnePixelSplitter all = new OnePixelSplitter(false, "PipelineDesk.workflows", 0.15f);
+        OnePixelSplitter all = new OnePixelSplitter(false, "PipelineDesk.list", 0.175f);
         all.setFirstComponent(left);
         all.setSecondComponent(right);
-        setContent(all);
+        desk = new Desk(project, Ui.toolbar(this, true, actions), all);
+        setContent(desk);
+        desk.connection("Connecting…", Look.GRAY);
 
         addHierarchyListener(e -> {
             if ((e.getChangeFlags() & HierarchyEvent.SHOWING_CHANGED) != 0) shown(isShowing());
@@ -183,20 +233,20 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     }
 
     private AnAction logAction(RunTable table) {
-        AnAction action = Ui.action("Show Log", AllIcons.Actions.ToggleVisibility, () -> logJob(table) != null, () -> showLog(table));
+        AnAction action = Ui.tool("Logs", AllIcons.Debugger.Console, null, () -> logJob(table) != null, () -> showLog(table));
         action.registerCustomShortcutSet(CommonShortcuts.ENTER, table);
         return action;
     }
 
     private static AnAction browseAction(RunTable table) {
-        return Ui.action("Open in Browser", AllIcons.General.Web, () -> table.getSelectedObject() != null, () -> {
+        return Ui.tool("Open in browser", Look.icon("external"), null, () -> table.getSelectedObject() != null, () -> {
             Row row = table.getSelectedObject();
             BrowserUtil.browse(row.job() == null ? row.run().url() : row.job().url());
         });
     }
 
     private CiRepository repository() {
-        return (CiRepository) repositories.getSelectedItem();
+        return repository;
     }
 
     private CiClient client() {
@@ -228,24 +278,27 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
         List<List<String>> keys = found.stream().map(CiRepository::key).toList();
         if (keys.equals(shownRepositories)) return;
         shownRepositories = keys;
-        List<String> selected = repository() == null ? null : repository().key();
-        updating = true;
-        repositories.removeAllItems();
-        for (CiRepository each : found) {
-            repositories.addItem(each);
-            if (each.key().equals(selected)) repositories.setSelectedItem(each);
-        }
-        if (repository() == null || !repository().key().equals(selected)) branchFilter.value = null;
-        repositories.setVisible(found.size() > 1);
-        updating = false;
+        CiRepository before = repository;
+        repositories = found;
+        repository = found.stream().filter(it -> before != null && it.key().equals(before.key())).findFirst().orElse(found.isEmpty() ? null : found.getFirst());
+        if (before == null || repository == null || !repository.key().equals(before.key())) branchFilter.value(null);
+        loadWorkflows();
+    }
+
+    private void choose(CiRepository chosen) {
+        repository = chosen;
+        branchFilter.value(null);
         loadWorkflows();
     }
 
     private void loadWorkflows() {
         runLoader.cancel();
         jobs.clear();
+        latest.clear();
         CiRepository repository = repository();
         CiClient client = client();
+        repositoryName.setText(repository == null ? " " : (repository.name + " / workflows").toUpperCase(Locale.ROOT));
+        desk.connection(client == null ? "Not connected" : "Connecting…", Look.GRAY);
         if (client == null) {
             workflowLoader.cancel();
             workflows.setPaintBusy(false);
@@ -261,6 +314,7 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
             return client.workflows(repository.preferredBranch());
         }, found -> {
             workflows.setPaintBusy(false);
+            desk.connected(repository.name);
             showWorkflows(found);
             showHistory();
         }, e -> {
@@ -272,11 +326,19 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     }
 
     private void showWorkflows(List<CiWorkflow> found) {
+        loadedWorkflows = found;
+        filterWorkflows();
+    }
+
+    /** The selected one stays in the list, so that typing does not change the history. */
+    private void filterWorkflows() {
         String selected = workflow() == null ? null : workflow().id();
+        String text = search.getText().trim();
         updating = true;
         workflowModel.removeAll();
-        if (!found.isEmpty()) workflowModel.add(ALL);
-        workflowModel.add(found);
+        if (!loadedWorkflows.isEmpty()) workflowModel.add(ALL);
+        workflowModel.add(loadedWorkflows.stream().filter(it -> it.id().equals(selected)
+            || StringUtil.containsIgnoreCase(it.name(), text) || StringUtil.containsIgnoreCase(it.path(), text)).toList());
         workflows.setSelectedIndex(0);
         for (int i = 0; i < workflowModel.getSize(); i++) if (workflowModel.getElementAt(i).id().equals(selected)) workflows.setSelectedIndex(i);
         updating = false;
@@ -293,7 +355,7 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     }
 
     private RunFilter filter() {
-        return new RunFilter(workflow(), branchFilter.value, statusFilter.value);
+        return new RunFilter(workflow(), branchFilter.value(), statusFilter.value());
     }
 
     private void loadOlder() {
@@ -322,8 +384,12 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
         if (client == null || workflowModel.isEmpty() || !visible) return;
         RunFilter filter = filter();
         runLoader.load(() -> client.runs(filter, 1), newest -> {
-            showRuns(CiRun.refresh(runs, newest));
+            if (filter.branch() == null && filter.status() == null) {
+                newest.reversed().forEach(it -> latest.put(it.workflowId(), it.status()));
+                workflows.repaint();
+            }
             if (pages == 1) older.setVisible(newest.size() == CiRun.PAGE_SIZE);
+            showRuns(CiRun.refresh(runs, newest));
             if (newest.isEmpty()) message(filter.branch() == null && filter.status() == null ? "No runs yet" : "No runs match the filters");
             pollLater();
         }, e -> {
@@ -349,8 +415,6 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
             .filter(it -> it.id() > awaited.lastKnownRun() && it.workflowId().equals(awaited.workflow().id())).findFirst().orElse(null);
         if (started != null) {
             awaited = null;
-            history.open.add(Row.of(started).id());
-            showRows();
             history.select(Row.of(started).id());
             history.scrollRectToVisible(history.getCellRect(history.getSelectedRow(), 0, true));
         } else if (before == null && !found.isEmpty()) {
@@ -360,31 +424,24 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     }
 
     private void showRows() {
-        List<Row> rows = new ArrayList<>();
-        for (CiRun run : runs) {
-            Row row = Row.of(run);
-            rows.add(row);
-            if (history.open.contains(row.id())) rows.addAll(Row.below(run, jobs.get(run.id()), history.open));
-        }
-        history.show(rows);
-    }
-
-    private void toggled() {
-        showRows();
-        loadJobs();
+        history.mixed = workflow() == null;
+        history.show(runs.stream().map(Row::of).toList());
+        // The filters and the older pages are why it can be fewer than there are.
+        runCount.setText(runs.isEmpty() ? "" : runs.size() + (older.isVisible() ? "+" : "") + (runs.size() == 1 ? " run" : " runs"));
+        desk.footer("GitHub Actions · " + (workflow() == null ? ALL.name() : workflow().name()), "Updated " + DateFormatUtil.formatTime(System.currentTimeMillis()));
     }
 
     private void selected() {
         CiRun run = run();
-        details.show(run, run == null ? null : jobs.get(run.id()));
+        details.show(client(), run, run == null ? null : jobs.get(run.id()));
         loadJobs();
     }
 
-    /** Loads the jobs of all opened runs and of the selected one, unless they are known and cannot change any more. */
+    /** Loads the jobs of the selected run, unless they are known and cannot change any more. */
     private void loadJobs() {
         CiClient client = client();
         List<CiRun> wanted = runs.stream()
-            .filter(it -> history.open.contains(Row.of(it).id()) || run() != null && run().id() == it.id())
+            .filter(it -> run() != null && run().id() == it.id())
             .filter(it -> {
                 Row.Jobs known = jobs.get(it.id());
                 return known == null || known.error() != null || known.active() || !known.run().equals(it);
@@ -399,13 +456,10 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
         }
         List<Callable<Row.Jobs>> calls = wanted.stream().<Callable<Row.Jobs>>map(it -> () -> jobs(client, it)).toList();
         jobLoader.load(() -> CiHttp.all(calls), found -> {
-            for (Row.Jobs each : found) {
-                jobs.put(each.run().id(), each);
-                if (each.jobs() != null) history.openNews(each.run(), each.jobs());
-            }
+            for (Row.Jobs each : found) jobs.put(each.run().id(), each);
             showRows();
             CiRun run = run();
-            details.show(run, run == null ? null : jobs.get(run.id()));
+            details.show(client, run, run == null ? null : jobs.get(run.id()));
         }, e -> notifyFailure("Loading the jobs failed", e));
     }
 
@@ -417,17 +471,9 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
         }
     }
 
-    private static String started(Row row) {
-        Instant started = row.started();
-        if (started == null) return "";
-        return row.level() == 0 ? DateFormatUtil.formatPrettyDateTime(started.toEpochMilli()) : DateFormatUtil.formatTimeWithSeconds(started.toEpochMilli());
-    }
-
-    /** The one of a run is only known once its jobs are. */
     private String duration(Row row) {
-        if (row.level() > 0) return Ui.duration(row.duration(Instant.now()));
         Row.Jobs known = jobs.get(row.run().id());
-        return known == null || known.jobs() == null ? "" : Ui.duration(CiJob.duration(known.jobs()));
+        return Ui.duration(row.run().duration(known == null ? null : known.jobs(), Instant.now()));
     }
 
     /** The job of the selected row. For a run it is the one that failed, or its first one. Null when there is none. */
@@ -448,9 +494,13 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
             it -> ((LogPanel) it).showStep(row.step()));
     }
 
+    private void openJob(String row) {
+        if (details.timeline.select(row)) showLog(details.timeline);
+    }
+
     private List<CiWorkflow> runnable() {
         if (client() == null) return List.of();
-        List<CiWorkflow> choices = workflow() == null ? workflowModel.getItems() : List.of(workflow());
+        List<CiWorkflow> choices = workflow() == null ? loadedWorkflows : List.of(workflow());
         return choices.stream().filter(CiWorkflow::runnable).toList();
     }
 
@@ -474,8 +524,8 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
         RunDialog dialog = new RunDialog(project, repository(), workflow);
         if (!dialog.showAndGet()) return;
         awaited = new Awaited(workflow, dialog.lastKnownRun(), Instant.now().plusSeconds(60));
-        branchFilter.value = null;
-        statusFilter.value = null;
+        branchFilter.value(null);
+        statusFilter.value(null);
         showHistory();
     }
 
@@ -504,6 +554,7 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     }
 
     private void failure(CiException e) {
+        desk.connection("Not connected", Look.RED);
         StatusText text = message(e.getMessage());
         if (e.status == 401) {
             text.appendLine("Log in…", SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES, _ -> {
@@ -517,22 +568,22 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     @Override
     public void dispose() {
         watches.forEach(it -> it.cancel(null));
+        Disposer.dispose(details);
         for (Loader loader : List.of(repositoryLoader, workflowLoader, runLoader, olderLoader, jobLoader)) loader.cancel();
     }
 
-    private static final class WorkflowRenderer extends ColoredListCellRenderer<CiWorkflow> {
+    /** The name on the left, how the last run ended on the right. */
+    private final class WorkflowRenderer implements ListCellRenderer<CiWorkflow> {
+        private final Cell cell = new Cell();
+
         @Override
-        protected void customizeCellRenderer(@NotNull JList<? extends CiWorkflow> list, CiWorkflow value, int index, boolean selected, boolean hasFocus) {
-            if (value == ALL) {
-                setIcon(AllIcons.Nodes.Folder);
-                append(value.name());
-                return;
-            }
-            setIcon(value.runnable() ? AllIcons.Actions.Execute : AllIcons.FileTypes.Yaml);
-            append(value.name(), value.runnable() ? SimpleTextAttributes.REGULAR_ATTRIBUTES : SimpleTextAttributes.GRAYED_ATTRIBUTES);
-            append("  " + value.path().substring(value.path().lastIndexOf('/') + 1), SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES);
-            setToolTipText(value.runnable() ? "Double-click to run"
-                : "Cannot be started by hand: no workflow_dispatch trigger on the current or the default branch");
+        public Component getListCellRendererComponent(JList<? extends CiWorkflow> list, CiWorkflow value, int index, boolean selected, boolean hasFocus) {
+            CiStatus last = latest.get(value.id());
+            cell.start(list, selected).round().left(18).front(value == ALL ? AllIcons.Nodes.Folder : Ui.WORKFLOW).end(last == null ? null : last.icon());
+            if (value == ALL || value.runnable()) cell.plain(value.name());
+            else cell.gray(value.name());
+            return cell.done(value == ALL ? null : value.path().substring(value.path().lastIndexOf('/') + 1) + ". " + (last == null ? "" : "Last run: " + last.text + ". ")
+                + (value.runnable() ? "Double-click to run" : "Cannot be started by hand: no workflow_dispatch trigger on the current or the default branch"));
         }
     }
 }

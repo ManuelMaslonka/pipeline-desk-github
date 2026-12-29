@@ -20,11 +20,11 @@ public class CiModelTest {
     private static final Instant START = Instant.parse("2026-01-01T10:00:00Z");
 
     private static CiRun run(long id) {
-        return new CiRun(id, id, "run", "1", "CI", "main", "push", CiStatus.SUCCESS, Instant.EPOCH, "", true);
+        return new CiRun(id, id, "run", "1", "CI", "main", "push", CiStatus.SUCCESS, Instant.EPOCH, "", true, "", "", null);
     }
 
     private static CiJob job(Instant start, Instant end, CiStatus status, CiStep... steps) {
-        return new CiJob(1, "job", status, "", start, end, List.of(steps));
+        return new CiJob(1, "job", status, "", start, end, List.of(steps), Set.of());
     }
 
     private static CiInput input(String name, InputType type, String defaultValue, boolean required, boolean variable) {

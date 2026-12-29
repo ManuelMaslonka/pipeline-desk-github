@@ -1,5 +1,8 @@
 package com.maslonka.pipelinedesk;
 
+import com.intellij.openapi.progress.ProgressIndicator;
+
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
@@ -22,6 +25,10 @@ interface CiClient {
     List<CiJob> jobs(CiRun run) throws CiException;
 
     String log(CiJob job) throws CiException;
+
+    List<CiArtifact> artifacts(CiRun run) throws CiException;
+
+    void download(CiArtifact artifact, Path target, ProgressIndicator indicator) throws CiException;
 
     void cancel(CiRun run) throws CiException;
 

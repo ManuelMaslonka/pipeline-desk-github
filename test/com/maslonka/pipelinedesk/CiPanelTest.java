@@ -7,6 +7,7 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.util.IconLoader;
 import com.intellij.testFramework.ExtensionTestUtil;
+import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.testFramework.PlatformTestUtil;
 import com.intellij.testFramework.fixtures.BasePlatformTestCase;
 import com.intellij.ui.IconManager;
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.Flow;
 
 import javax.imageio.ImageIO;
 import javax.swing.JComponent;
+import javax.swing.JTextArea;
 import javax.swing.LookAndFeel;
 import javax.swing.UIManager;
 import java.awt.Component;
@@ -31,6 +33,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -60,7 +63,7 @@ public class CiPanelTest extends BasePlatformTestCase {
     private CiPanel panel;
 
     private static CiRun run(long id, String title, CiWorkflow workflow, String branch, CiStatus status, int secondsAgo) {
-        return new CiRun(id, id, title, workflow.id(), workflow.name(), branch, "push by jana", status, NOW.minusSeconds(secondsAgo), "https://example.com/" + id, true);
+        return new CiRun(id, id, title, workflow.id(), workflow.name(), branch, "push by jana", status, NOW.minusSeconds(secondsAgo), "https://example.com/" + id, true, "", "", NOW.minusSeconds(secondsAgo - 60));
     }
 
     private static CiStep step(CiRun run, String name, CiStatus status, int from, int to) {
@@ -70,7 +73,8 @@ public class CiPanelTest extends BasePlatformTestCase {
     private static CiJob job(CiRun run, int id, String name, CiStatus status, int from, int to, CiStep... steps) {
         boolean waits = status == CiStatus.QUEUED;
         return new CiJob(run.id() * 10 + id, name, status, run.url() + "/" + id, waits ? null : run.started().plusSeconds(from),
-            waits || status == CiStatus.RUNNING ? null : run.started().plusSeconds(to), List.of(steps));
+            waits || status == CiStatus.RUNNING ? null : run.started().plusSeconds(to), List.of(steps),
+            id == 3 ? Set.of(run.id() * 10 + 1, run.id() * 10 + 2) : Set.of());
     }
 
     private static List<CiJob> jobsOf(CiRun run) {
@@ -135,6 +139,16 @@ public class CiPanelTest extends BasePlatformTestCase {
                 + start.plusSeconds(18) + " ##[group]Run ./build.sh\n" + start.plusSeconds(18) + " clean test\n" + start.plusSeconds(18) + " ##[endgroup]\n"
                 + (start.plusSeconds(20) + " \u001b[32m> Task :compileJava\u001b[0m\n").repeat(30)
                 + start.plusSeconds(100) + " ##[error]CiPanelTest > filters branches FAILED\n" + start.plusSeconds(101) + " BUILD FAILED in 1m 21s\n";
+        }
+
+        @Override
+        public List<CiArtifact> artifacts(CiRun run) {
+            return List.of(new CiArtifact("test-report", "test-report.zip", 48_213, false, ""), new CiArtifact("coverage", "coverage.zip", 1_204_113, true, ""));
+        }
+
+        @Override
+        public void download(CiArtifact artifact, Path target, ProgressIndicator indicator) {
+            throw new AssertionError("nobody pressed Download");
         }
 
         @Override
@@ -206,58 +220,91 @@ public class CiPanelTest extends BasePlatformTestCase {
         }
     }
 
-    public void testAClickOpensARunToItsJobsAndSteps() throws IOException {
+    public void testAClickShowsTheJobsOfARunAndTheStepsOfAJob() throws IOException {
         assertEquals("the newest run is selected", 0, panel.history.getSelectedRow());
-        waitFor("timeline", () -> titles(panel.details.timeline).equals(
-            List.of("lint", "test (ubuntu)", "Checkout", "Set up Java", "Build and test", "publish")));
+        waitFor("jobs", () -> titles(panel.details.timeline).equals(List.of("lint", "test (ubuntu)", "publish")));
 
         click(panel.history, "Fix the filter of branches");
-        waitFor("jobs", () -> panel.history.getRowCount() == 11);
-        assertEquals("only the failed job opens by itself", List.of("Fix the filter of branches", "lint", "test (ubuntu)", "Checkout",
-            "Set up Java", "Build and test", "Upload the report", "publish"), titles(panel.history).subList(1, 9));
-        assertEquals("2 m 41 s", panel.history.getValueAt(1, 4));
+        waitFor("its duration", () -> panel.history.getValueAt(1, 2).equals("2m 41s"));
+        assertEquals("the history stays short", 4, panel.history.getRowCount());
+        click(panel.details.timeline, "test (ubuntu)");
+        assertEquals(List.of("lint", "test (ubuntu)", "Checkout", "Set up Java", "Build and test", "Upload the report", "publish"), titles(panel.details.timeline));
         snapshot("history", panel);
+        click(panel.details.timeline, "test (ubuntu)");
+        assertEquals(3, panel.details.timeline.getRowCount());
+    }
 
-        click(panel.history, "lint");
-        assertEquals(13, panel.history.getRowCount());
-        click(panel.history, "Fix the filter of branches");
-        assertEquals(4, panel.history.getRowCount());
-        assertEquals(1, panel.history.getSelectedRow());
+    public void testTheGraphShowsTheSelectedRun() throws IOException {
+        waitFor("jobs", () -> panel.details.graph.getComponentCount() == 3);
+        panel.details.tabs.setSelectedIndex(DetailsPanel.GRAPH);
+        snapshot("graph", panel);
+        click(panel.history, "Update dependencies");
+        waitFor("reason", () -> panel.details.graph.getEmptyText().getText().equals("The jobs are gone"));
+        assertEquals(0, panel.details.graph.getComponentCount());
+    }
+
+    public void testTheTabsShowTheEndOfTheLogTheLogAndTheArtifacts() throws IOException {
+        panel.history.setRowSelectionInterval(1, 1);
+        JTextArea tail = UIUtil.findComponentOfType(panel.details.tail, JTextArea.class);
+        waitFor("the end of the log", () -> tail.getText().stripTrailing().endsWith("CiPanelTest > filters branches FAILED"));
+        snapshot("timeline", panel);
+        panel.details.tabs.setSelectedIndex(DetailsPanel.LOGS);
+        LogPanel log = UIUtil.findComponentOfType(panel.details, LogPanel.class);
+        assertEquals("the job that failed", 4, UIUtil.findComponentOfType(log, JBList.class).getModel().getSize());
+        snapshot("logs", panel);
+        panel.details.tabs.setSelectedIndex(DetailsPanel.ARTIFACTS);
+        waitFor("artifacts", () -> panel.details.artifacts.list.getModel().getSize() == 2);
+        snapshot("artifacts", panel);
+        panel.history.setRowSelectionInterval(2, 2);
+        panel.details.tabs.setSelectedIndex(DetailsPanel.LOGS);
+        assertNotSame("another run, another log", log, UIUtil.findComponentOfType(panel.details, LogPanel.class));
+    }
+
+    public void testTheSearchHidesOtherWorkflowsButNotTheSelectedOne() {
+        panel.workflows.setSelectedIndex(1);
+        waitFor("its runs", () -> panel.history.getRowCount() == 3);
+        panel.search.setText("CODE");
+        assertEquals(List.of("All workflows", "Test", "CodeQL"), IntStream.range(0, panel.workflows.getModel().getSize())
+            .mapToObj(it -> panel.workflows.getModel().getElementAt(it).name()).toList());
+        assertEquals(1, panel.workflows.getSelectedIndex());
+        assertEquals("the history stays", 3, panel.history.getRowCount());
+        panel.search.setText("");
+        assertEquals(4, panel.workflows.getModel().getSize());
     }
 
     public void testTheArrowKeysOpenAndCloseLikeInATree() {
-        panel.history.setRowSelectionInterval(1, 1);
+        RunTable timeline = panel.details.timeline;
+        waitFor("jobs", () -> timeline.getRowCount() == 3);
+        timeline.setRowSelectionInterval(1, 1);
         press("openRow");
-        waitFor("jobs", () -> panel.history.getRowCount() == 11);
-        panel.history.setRowSelectionInterval(5, 5);
+        assertEquals(6, timeline.getRowCount());
+        timeline.setRowSelectionInterval(3, 3);
         press("closeRow");
-        assertEquals("from a step to its job", 3, panel.history.getSelectedRow());
+        assertEquals("from a step to its job", 1, timeline.getSelectedRow());
         press("closeRow");
-        assertEquals("the job is closed", 7, panel.history.getRowCount());
-        press("closeRow");
-        press("closeRow");
-        assertEquals(4, panel.history.getRowCount());
+        assertEquals("the job is closed", 3, timeline.getRowCount());
     }
 
     private void press(String name) {
-        panel.history.getActionMap().get(name).actionPerformed(null);
+        panel.details.timeline.getActionMap().get(name).actionPerformed(null);
     }
 
     public void testARefreshKeepsWhatIsOpenAndSelected() {
-        click(panel.history, "Add the timeline");
-        waitFor("jobs", () -> panel.history.getRowCount() == 10);
-        panel.history.setRowSelectionInterval(5, 5);
-        String selected = titles(panel.history).get(5);
+        RunTable timeline = panel.details.timeline;
+        waitFor("jobs", () -> timeline.getRowCount() == 3);
+        click(timeline, "test (ubuntu)");
+        timeline.setRowSelectionInterval(3, 3);
+        String selected = titles(timeline).get(3);
         runs = Stream.concat(Stream.of(run(15, "Newer", ci, "master", CiStatus.QUEUED, 1)), runs.stream()).toList();
         waitFor("the next refresh", () -> titles(panel.history).getFirst().equals("Newer"));
-        assertEquals(11, panel.history.getRowCount());
-        assertEquals(6, panel.history.getSelectedRow());
-        assertEquals(selected, titles(panel.history).get(6));
+        assertEquals("the run stays selected", 1, panel.history.getSelectedRow());
+        assertEquals(6, timeline.getRowCount());
+        assertEquals(selected, titles(timeline).get(timeline.getSelectedRow()));
     }
 
     public void testSaysWhyTheJobsAreMissing() {
         click(panel.history, "Update dependencies");
-        waitFor("reason", () -> titles(panel.history).contains("The jobs are gone") && titles(panel.details.timeline).equals(List.of("The jobs are gone")));
+        waitFor("reason", () -> titles(panel.details.timeline).equals(List.of("The jobs are gone")));
     }
 
     public void testTheLogOpensAtTheErrorAndJumpsToSteps() throws IOException {
@@ -290,7 +337,9 @@ public class CiPanelTest extends BasePlatformTestCase {
         // Tables add their header and renderers do their layout only once they are part of a window.
         List<JBTable> tables = UIUtil.findComponentsOfType(panel, JBTable.class);
         tables.forEach(JBTable::addNotify);
-        panel.setSize(1600, 420);
+        List<JBList> lists = UIUtil.findComponentsOfType(panel, JBList.class);
+        lists.forEach(JBList::addNotify);
+        panel.setSize(1290, 710);
         for (int i = 0; i < 3; i++) layout(panel);
         PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue();
         layout(panel);
@@ -300,6 +349,7 @@ public class CiPanelTest extends BasePlatformTestCase {
         panel.paint(graphics);
         graphics.dispose();
         tables.forEach(JBTable::removeNotify);
+        lists.forEach(JBList::removeNotify);
         Path file = Path.of("build/snapshots/" + name + ".png");
         Files.createDirectories(file.getParent());
         ImageIO.write(image, "png", file.toFile());

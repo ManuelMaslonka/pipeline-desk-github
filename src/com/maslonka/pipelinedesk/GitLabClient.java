@@ -1,5 +1,6 @@
 package com.maslonka.pipelinedesk;
 
+import com.intellij.openapi.progress.ProgressIndicator;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -7,10 +8,16 @@ import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 
 import java.math.BigDecimal;
+import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -152,21 +159,52 @@ final class GitLabClient implements CiClient {
         return new CiRun(id, id, Json.string(json, "name", "Pipeline"), "pipeline", "Pipeline", Json.string(json, "ref", ""), Json.string(json, "source", ""),
             status, Json.instant(json, "created_at"), Json.string(json, "web_url", ""),
             // GitLab only retries the jobs that did not succeed.
-            status == CiStatus.FAILED || status == CiStatus.CANCELLED);
+            status == CiStatus.FAILED || status == CiStatus.CANCELLED, "", "",
+            CiRun.finished(status, Json.instant(json, "created_at"), Json.instant(json, "updated_at")));
     }
 
+    // shortcut: a job waits for the whole stage before it; `needs` is only in the GraphQL API, use that when somebody skips stages.
     @Override
     public List<CiJob> jobs(CiRun run) throws CiException {
-        return Json.objects(http.json(project + "/pipelines/" + run.id() + "/jobs?per_page=100")).stream()
+        List<JsonObject> found = Json.objects(http.json(project + "/pipelines/" + run.id() + "/jobs?per_page=100")).stream()
+            .sorted(Comparator.comparingLong(it -> it.get("id").getAsLong())).toList();
+        Map<String, Set<Long>> stages = new LinkedHashMap<>();
+        for (JsonObject job : found) stages.computeIfAbsent(Json.string(job, "stage", ""), _ -> new HashSet<>()).add(job.get("id").getAsLong());
+        Map<String, Set<Long>> after = new HashMap<>();
+        Set<Long> last = Set.of();
+        for (Map.Entry<String, Set<Long>> stage : stages.entrySet()) {
+            after.put(stage.getKey(), last);
+            last = stage.getValue();
+        }
+        return found.stream()
             .map(it -> new CiJob(it.get("id").getAsLong(), Json.string(it, "stage") + ": " + Json.string(it, "name"), status(it),
-                Json.string(it, "web_url", ""), Json.instant(it, "started_at"), Json.instant(it, "finished_at"), List.of()))
-            .sorted(Comparator.comparingLong(CiJob::id))
+                Json.string(it, "web_url", ""), Json.instant(it, "started_at"), Json.instant(it, "finished_at"), List.of(),
+                after.get(Json.string(it, "stage", ""))))
             .toList();
     }
 
     @Override
     public String log(CiJob job) throws CiException {
         return http.text(project + "/jobs/" + job.id() + "/trace", "text/plain");
+    }
+
+    @Override
+    public List<CiArtifact> artifacts(CiRun run) throws CiException {
+        return Json.objects(http.json(project + "/pipelines/" + run.id() + "/jobs?per_page=100")).stream()
+            .filter(it -> it.get("artifacts_file") instanceof JsonObject)
+            .map(it -> {
+                JsonObject file = it.getAsJsonObject("artifacts_file");
+                Instant expires = Json.instant(it, "artifacts_expire_at");
+                String name = Json.string(file, "filename", "artifacts.zip");
+                return new CiArtifact(Json.string(it, "name") + ": " + name, name, file.get("size").getAsLong(),
+                    expires != null && expires.isBefore(Instant.now()), project + "/jobs/" + it.get("id").getAsLong() + "/artifacts");
+            })
+            .toList();
+    }
+
+    @Override
+    public void download(CiArtifact artifact, Path target, ProgressIndicator indicator) throws CiException {
+        http.download(artifact.url(), target, indicator);
     }
 
     @Override

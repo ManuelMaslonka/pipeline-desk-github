@@ -4,6 +4,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.util.concurrency.AppExecutorUtil;
 import com.intellij.util.io.HttpRequests;
 import com.intellij.util.io.RequestBuilder;
@@ -12,6 +13,9 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -56,7 +60,28 @@ final class CiHttp {
         return text(url, null, accept);
     }
 
+    /** Writes next to the target first, so a broken download does not leave half a file or damage the old one. {@code indicator} may be null. */
+    void download(String url, Path target, ProgressIndicator indicator) throws CiException {
+        send(url, null, "*/*", it -> {
+            Path part = Files.createTempFile(target.toAbsolutePath().getParent(), target.getFileName().toString(), ".part");
+            try {
+                it.saveToFile(part, indicator);
+                Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(part);
+            }
+            return null;
+        });
+    }
+
     private String text(String url, JsonElement body, String accept) throws CiException {
+        return send(url, body, accept, it -> {
+            if (body != null) it.write(body.toString());
+            return it.readString();
+        });
+    }
+
+    private <T> T send(String url, JsonElement body, String accept, HttpRequests.RequestProcessor<T> read) throws CiException {
         String authorization = "Bearer " + token.get();
         String host = URI.create(url).getHost();
         RequestBuilder request = body == null ? HttpRequests.request(url) : HttpRequests.post(url, "application/json");
@@ -68,10 +93,7 @@ final class CiHttp {
                 .tuner(it -> {
                     if (it.getURL().getHost().equals(host)) it.setRequestProperty("Authorization", authorization);
                 })
-                .connect(it -> {
-                    if (body != null) it.write(body.toString());
-                    return it.readString();
-                });
+                .connect(read);
         } catch (HttpRequests.HttpStatusException e) {
             if (e.getStatusCode() == 401) token.refused();
             throw new CiException(errorMessage(e.getStatusCode(), String.valueOf(e.getMessage())), e, e.getStatusCode());

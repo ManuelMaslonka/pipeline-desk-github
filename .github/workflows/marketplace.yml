@@ -1,0 +1,152 @@
+name: Release Pipeline Desk for GitHub
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Version to submit to Marketplace
+        type: choice
+        required: true
+        default: patch
+        options:
+          - current
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      base: ${{ steps.snapshot.outputs.base }}
+      revision: ${{ steps.snapshot.outputs.revision }}
+      version: ${{ steps.snapshot.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare release snapshot
+        id: snapshot
+        shell: bash
+        env:
+          RELEASE_TYPE: ${{ inputs.release }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/master)
+              base=$(git rev-parse HEAD)
+              source=$(git rev-parse --verify refs/remotes/origin/develop)
+              ;;
+            refs/heads/develop)
+              source=$(git rev-parse HEAD)
+              base=$(git rev-parse --verify refs/remotes/origin/master)
+              git switch --detach "$base"
+              ;;
+            *)
+              echo "Run Marketplace releases from master or develop." >&2
+              exit 1
+              ;;
+          esac
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-ff --no-commit "$source"
+          version=$(python3 .github/scripts/release-version.py "$RELEASE_TYPE")
+          git add resources/META-INF/plugin.xml
+          git commit --allow-empty -m "Release $version"
+          git branch prepared-release
+          git bundle create "$RUNNER_TEMP/release.bundle" refs/heads/prepared-release "^$base" "^$source"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-snapshot
+          path: ${{ runner.temp }}/release.bundle
+          if-no-files-found: error
+          overwrite: true
+
+  build:
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_revision: ${{ needs.prepare.outputs.revision }}
+
+  publish:
+    needs: [prepare, build]
+    permissions:
+      contents: write
+    concurrency:
+      group: marketplace-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-snapshot
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: pipeline-desk-github
+          path: dist
+
+      - name: Merge the verified release into master and tag it
+        shell: bash
+        env:
+          RELEASE_BASE: ${{ needs.prepare.outputs.base }}
+          RELEASE_REVISION: ${{ needs.prepare.outputs.revision }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          MARKETPLACE_TOKEN: ${{ secrets.JETBRAINS_MARKETPLACE_TOKEN }}
+        run: |
+          if [[ -z "$MARKETPLACE_TOKEN" ]]; then
+            echo "Set the JETBRAINS_MARKETPLACE_TOKEN repository secret." >&2
+            exit 1
+          fi
+          git fetch "$RUNNER_TEMP/release.bundle" refs/heads/prepared-release
+          test "$(git rev-parse FETCH_HEAD)" = "$RELEASE_REVISION"
+          test "$(git rev-parse "$RELEASE_REVISION^1")" = "$RELEASE_BASE"
+          tag="v$RELEASE_VERSION"
+
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            if [[ "$GITHUB_RUN_ATTEMPT" -gt 1 && "$(git rev-parse "$tag^{commit}")" = "$RELEASE_REVISION" ]] &&
+               git tag -l --format="%(contents)" "$tag" | grep -Fxq "GitHub Actions run: $GITHUB_RUN_ID"; then
+              echo "Reusing $tag from this release run."
+              exit 0
+            fi
+            echo "Tag $tag already exists. Select a new version." >&2
+            exit 1
+          fi
+
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              tag -a "$tag" "$RELEASE_REVISION" -m "Release $RELEASE_VERSION" -m "GitHub Actions run: $GITHUB_RUN_ID"
+          git push --atomic --force-with-lease="refs/heads/master:$RELEASE_BASE" origin \
+            "$RELEASE_REVISION:refs/heads/master" "refs/tags/$tag"
+
+      - name: Submit update to JetBrains Marketplace
+        env:
+          MARKETPLACE_TOKEN: ${{ secrets.JETBRAINS_MARKETPLACE_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -z "$MARKETPLACE_TOKEN" ]]; then
+            echo "Set the JETBRAINS_MARKETPLACE_TOKEN repository secret." >&2
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 120 \
+            --header "Authorization: Bearer $MARKETPLACE_TOKEN" \
+            --form-string 'xmlId=com.maslonka.pipeline-desk-github' \
+            --form 'file=@dist/pipeline-desk-github.zip' \
+            --output "$RUNNER_TEMP/marketplace-response.json" \
+            https://plugins.jetbrains.com/api/updates/upload
+          echo "Update submitted to JetBrains Marketplace."

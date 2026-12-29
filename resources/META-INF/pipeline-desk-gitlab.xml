@@ -1,0 +1,5 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="com.maslonka.pipeline-desk-github">
+        <host implementation="com.maslonka.pipelinedesk.GitLabHost"/>
+    </extensions>
+</idea-plugin>

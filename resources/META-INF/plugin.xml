@@ -1,31 +1,40 @@
 <idea-plugin>
-    <id>com.maslonka.ci-runner</id>
-    <name>CI Runner</name>
+    <id>com.maslonka.pipeline-desk-github</id>
+    <name>Pipeline Desk for GitHub</name>
+    <version>1.0.0</version>
     <vendor>Maslonka</vendor>
     <description><![CDATA[
-        <p>Run GitHub Actions workflows and GitLab pipelines from your JetBrains IDE.</p>
+        <p>Run GitHub Actions workflows and GitLab pipelines, follow them on a timeline and read their logs without leaving
+        your JetBrains IDE.</p>
         <ul>
             <li>Finds the repositories, workflows and parameters of the open project by itself. Other repositories can be added in Settings.</li>
             <li>Builds a form for workflow inputs: text, numbers, checkboxes, choices and environments.</li>
-            <li>Shows the history of runs with their jobs, steps and logs, and lets you cancel or re-run them.</li>
-            <li>Uses the GitHub and GitLab accounts you are already logged in to in the IDE.</li>
+            <li>Shows the history of runs. A click opens a run to its jobs and steps, and you can cancel it or run it again.</li>
+            <li>Draws the jobs and steps of a run on a timeline, also while it runs.</li>
+            <li>Opens the log of a job next to its steps, at the first error or at the step you chose.</li>
         </ul>
+        <p>Uses the GitHub and GitLab accounts you are already logged in to in the IDE and stores no tokens of its own.</p>
+        <p>This is an independent project, not affiliated with or endorsed by GitHub or GitLab. GitHub® is a registered trademark
+        of GitHub, Inc. GitLab® is a registered trademark of GitLab Inc.</p>
     ]]></description>
+    <change-notes><![CDATA[
+        <p>The first version.</p>
+    ]]></change-notes>
 
     <depends>com.intellij.modules.platform</depends>
     <depends>Git4Idea</depends>
-    <depends optional="true" config-file="ci-runner-github.xml">org.jetbrains.plugins.github</depends>
-    <depends optional="true" config-file="ci-runner-gitlab.xml">org.jetbrains.plugins.gitlab</depends>
+    <depends optional="true" config-file="pipeline-desk-github.xml">org.jetbrains.plugins.github</depends>
+    <depends optional="true" config-file="pipeline-desk-gitlab.xml">org.jetbrains.plugins.gitlab</depends>
 
     <extensionPoints>
-        <extensionPoint name="host" interface="com.maslonka.cirunner.CiHost" dynamic="true"/>
+        <extensionPoint name="host" interface="com.maslonka.pipelinedesk.CiHost" dynamic="true"/>
     </extensionPoints>
 
     <extensions defaultExtensionNs="com.intellij">
-        <toolWindow id="CI Runner" anchor="bottom" canCloseContents="true" icon="/icons/ciRunner.svg"
-                    factoryClass="com.maslonka.cirunner.CiToolWindowFactory"/>
-        <projectConfigurable id="com.maslonka.ci-runner" parentId="project.propVCSSupport.Mappings" displayName="CI Runner"
-                             instance="com.maslonka.cirunner.CiConfigurable"/>
-        <notificationGroup id="CI Runner" displayType="BALLOON"/>
+        <toolWindow id="Pipeline Desk for GitHub" anchor="bottom" canCloseContents="true" icon="/icons/pipelineDesk.svg"
+                    factoryClass="com.maslonka.pipelinedesk.CiToolWindowFactory"/>
+        <projectConfigurable id="com.maslonka.pipeline-desk-github" parentId="project.propVCSSupport.Mappings" displayName="Pipeline Desk for GitHub"
+                             instance="com.maslonka.pipelinedesk.CiConfigurable"/>
+        <notificationGroup id="Pipeline Desk for GitHub" displayType="BALLOON"/>
     </extensions>
 </idea-plugin>

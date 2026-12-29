@@ -5,4 +5,4 @@ pluginManagement {
     }
 }
 
-rootProject.name = "ci-runner"
+rootProject.name = "pipeline-desk-github"

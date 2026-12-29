@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>com.maslonka.pipeline-desk-github</id>
     <name>Pipeline Desk for GitHub</name>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
     <vendor>Maslonka</vendor>
     <description><![CDATA[
         <p>Run GitHub Actions workflows and GitLab pipelines, follow them on a timeline and read their logs without leaving

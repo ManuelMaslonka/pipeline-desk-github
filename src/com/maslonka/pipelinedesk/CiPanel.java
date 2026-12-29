@@ -60,6 +60,7 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     private static final CiWorkflow ALL = new CiWorkflow("", "All workflows", "", false);
 
     private final Project project;
+    private final Loader repositoryLoader;
     private final Loader workflowLoader;
     private final Loader runLoader;
     private final Loader olderLoader;
@@ -95,6 +96,7 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     CiPanel(Project project) {
         super(false, true);
         this.project = project;
+        repositoryLoader = new Loader(project);
         workflowLoader = new Loader(project);
         runLoader = new Loader(project);
         olderLoader = new Loader(project);
@@ -168,15 +170,16 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
         message("Looking for GitHub and GitLab repositories…");
         Stream<Flow<?>> sources = CiHost.EP.getExtensionList().stream().flatMap(it -> it.sources(project).stream());
         Stream.concat(Stream.of(CiSettings.of(project).repositories), sources).forEach(it -> watches.add(Coroutines.watch(project, it,
-            () -> ApplicationManager.getApplication().invokeLater(this::showRepositories, project.getDisposed()))));
+            () -> ApplicationManager.getApplication().invokeLater(this::findRepositories, project.getDisposed()))));
     }
 
     /** The history is only refreshed while somebody can see it. */
     void shown(boolean visible) {
         if (this.visible == visible) return;
         this.visible = visible;
-        if (visible) pollRuns();
-        else runLoader.cancel();
+        if (!visible) runLoader.cancel();
+        else if (client() != null && workflowModel.isEmpty()) loadWorkflows(); // Somebody may have logged in meanwhile.
+        else pollRuns();
     }
 
     private AnAction logAction(RunTable table) {
@@ -211,13 +214,17 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
         return row == null ? null : row.run();
     }
 
-    private void showRepositories() {
-        List<CiRepository> found = CiHost.EP.getExtensionList().stream()
-            .flatMap(it -> it.repositories(project).stream())
-            .sorted(Comparator.comparingInt(CiRepository::order))
-            .toList();
-        Set<List<String>> names = new HashSet<>();
-        found = found.stream().filter(it -> names.add(List.of(it.host, it.name.toLowerCase()))).toList();
+    private void findRepositories() {
+        repositoryLoader.load(() -> {
+            List<CiRepository> found = new ArrayList<>();
+            for (CiHost host : CiHost.EP.getExtensionList()) found.addAll(host.repositories(project));
+            found.sort(Comparator.comparingInt(CiRepository::order));
+            Set<List<String>> names = new HashSet<>();
+            return found.stream().filter(it -> names.add(List.of(it.host, it.name.toLowerCase()))).toList();
+        }, this::showRepositories, e -> message(e.getMessage()).appendLine("Try again", SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES, _ -> findRepositories()));
+    }
+
+    private void showRepositories(List<CiRepository> found) {
         List<List<String>> keys = found.stream().map(CiRepository::key).toList();
         if (keys.equals(shownRepositories)) return;
         shownRepositories = keys;
@@ -244,7 +251,8 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
             workflows.setPaintBusy(false);
             showWorkflows(List.of());
             showRuns(List.of());
-            showNoClient(repository);
+            message("No GitHub or GitLab repository in this project")
+                .appendLine("Add a repository…", SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES, _ -> Ui.configure(project));
             return;
         }
         workflows.setPaintBusy(true);
@@ -261,17 +269,6 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
             showRuns(List.of());
             failure(e);
         });
-    }
-
-    private void showNoClient(CiRepository repository) {
-        if (repository == null) {
-            message("No GitHub or GitLab repository in this project")
-                .appendLine("Add a repository…", SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES, _ -> Ui.configure(project));
-            return;
-        }
-        message("Log in to " + repository.host + " to see the workflows of " + repository.name)
-            .appendLine("Log in…", SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES,
-                _ -> ShowSettingsUtil.getInstance().showSettingsDialog(project, repository.host));
     }
 
     private void showWorkflows(List<CiWorkflow> found) {
@@ -507,13 +504,20 @@ final class CiPanel extends SimpleToolWindowPanel implements Disposable {
     }
 
     private void failure(CiException e) {
-        message(e.getMessage()).appendLine("Try again", SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES, _ -> loadWorkflows());
+        StatusText text = message(e.getMessage());
+        if (e.status == 401) {
+            text.appendLine("Log in…", SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES, _ -> {
+                ShowSettingsUtil.getInstance().showSettingsDialog(project, repository().host);
+                loadWorkflows();
+            });
+        }
+        text.appendLine("Try again", SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES, _ -> loadWorkflows());
     }
 
     @Override
     public void dispose() {
         watches.forEach(it -> it.cancel(null));
-        for (Loader loader : List.of(workflowLoader, runLoader, olderLoader, jobLoader)) loader.cancel();
+        for (Loader loader : List.of(repositoryLoader, workflowLoader, runLoader, olderLoader, jobLoader)) loader.cancel();
     }
 
     private static final class WorkflowRenderer extends ColoredListCellRenderer<CiWorkflow> {

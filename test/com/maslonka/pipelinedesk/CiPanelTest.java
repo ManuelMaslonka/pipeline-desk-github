@@ -151,7 +151,7 @@ public class CiPanelTest extends BasePlatformTestCase {
     private final class Host implements CiHost {
         @Override
         public List<CiRepository> repositories(Project project) {
-            return List.of(new CiRepository("GitHub", "maslonka/pipeline-desk-github", "1", new Client(), null, null));
+            return List.of(new CiRepository("GitHub", "maslonka/pipeline-desk-github", new Client(), null, null));
         }
 
         @Override
@@ -160,7 +160,7 @@ public class CiPanelTest extends BasePlatformTestCase {
         }
 
         @Override
-        public boolean knows(RepositoryUrl url) {
+        public boolean knows(Project project, RepositoryUrl url) {
             return true;
         }
     }

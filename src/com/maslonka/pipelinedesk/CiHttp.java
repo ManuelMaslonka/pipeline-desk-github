@@ -22,6 +22,10 @@ import java.util.concurrent.Future;
 final class CiHttp {
     interface Token {
         String get() throws CiException;
+
+        /** The server did not accept it. */
+        default void refused() {
+        }
     }
 
     private final Token token;
@@ -69,6 +73,7 @@ final class CiHttp {
                     return it.readString();
                 });
         } catch (HttpRequests.HttpStatusException e) {
+            if (e.getStatusCode() == 401) token.refused();
             throw new CiException(errorMessage(e.getStatusCode(), String.valueOf(e.getMessage())), e, e.getStatusCode());
         } catch (IOException e) {
             throw new CiException("Cannot reach " + host + ": " + e.getMessage(), e);

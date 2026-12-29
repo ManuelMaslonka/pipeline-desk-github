@@ -60,9 +60,8 @@ intellijPlatform {
         }
     }
     pluginVerification {
-        // Reported but accepted: the accounts of the GitHub and GitLab plugins are only reachable through internal classes.
-        failureLevel = VerifyPluginTask.FailureLevel.ALL - VerifyPluginTask.FailureLevel.INTERNAL_API_USAGES -
-            VerifyPluginTask.FailureLevel.EXPERIMENTAL_API_USAGES
+        // Marketplace refuses internal API.
+        failureLevel = VerifyPluginTask.FailureLevel.ALL - VerifyPluginTask.FailureLevel.EXPERIMENTAL_API_USAGES
         // Part of the bundled Git plugin's API that the verifier does not find in the IDE layout.
         externalPrefixes.add("com.intellij.dvcs")
         ides {
